@@ -1,0 +1,30 @@
+services:
+  # 🕵️ AI 문서 탐정 백엔드 (FastAPI)
+  backend:
+    build: .
+    container_name: rag-backend
+    ports:
+      - "8001:8001"
+    env_file:
+      - .env
+    environment:
+      - OLLAMA_URL=http://host.docker.internal:11434
+    command: ["python", "backend.py"]
+    # Host.docker.internal을 통해 로컬 Ollama에 자유롭게 접속할 수 있도록 추가
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  # 🚀 AI 문서 탐정 대시보드 (Streamlit)
+  frontend:
+    build: .
+    container_name: rag-frontend
+    ports:
+      - "8501:8501"
+    env_file:
+      - .env
+    # 백엔드 URL을 도커 내부 DNS 이름으로 변경 (선택 사항)
+    environment:
+      - API_ENDPOINT=http://backend:8001/query
+    command: ["streamlit", "run", "frontend.py", "--server.port=8501", "--server.address=0.0.0.0"]
+    depends_on:
+      - backend

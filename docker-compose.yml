@@ -1,4 +1,39 @@
 services:
+  # 🔍 OpenSearch 데이터베이스
+  opensearch:
+    image: opensearchproject/opensearch:latest
+    container_name: opensearch-node
+    environment:
+      - discovery.type=single-node
+      - bootstrap.memory_lock=true
+      - "OPENSEARCH_JAVA_OPTS=-Xms1024m -Xmx1024m"
+      - OPENSEARCH_INITIAL_ADMIN_PASSWORD=StrongPassword123! # OpenSearch 2.12+ 필수 (비밀번호 규칙: 대/소문자, 숫자, 특수문자 포함 8자 이상)
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 65536
+        hard: 65536
+    ports:
+      - "9200:9200"
+      - "9600:9600"
+    volumes:
+      - opensearch-data:/usr/share/opensearch/data
+
+  # 📊 OpenSearch 대시보드
+  opensearch-dashboards:
+    image: opensearchproject/opensearch-dashboards:latest
+    container_name: opensearch-dashboards
+    ports:
+      - "5601:5601"
+    environment:
+      - OPENSEARCH_HOSTS=["https://opensearch:9200"]
+      - OPENSEARCH_USERNAME=admin
+      - OPENSEARCH_PASSWORD=StrongPassword123!
+    depends_on:
+      - opensearch
+
   # 🕵️ AI 문서 탐정 백엔드 (FastAPI)
   backend:
     build: .
@@ -9,10 +44,13 @@ services:
       - .env
     environment:
       - OLLAMA_URL=http://host.docker.internal:11434
+      - OPENSEARCH_URL=https://opensearch:9200
     command: ["python", "backend.py"]
     # Host.docker.internal을 통해 로컬 Ollama에 자유롭게 접속할 수 있도록 추가
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    depends_on:
+      - opensearch
 
   # 🚀 AI 문서 탐정 대시보드 (Streamlit)
   frontend:
@@ -28,3 +66,6 @@ services:
     command: ["streamlit", "run", "frontend.py", "--server.port=8501", "--server.address=0.0.0.0"]
     depends_on:
       - backend
+
+volumes:
+  opensearch-data:

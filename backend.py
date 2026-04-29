@@ -6,7 +6,12 @@ from pydantic import BaseModel
 from pymongo import MongoClient
 from dotenv import load_dotenv
 import voyageai
-from langchain_ollama import ChatOllama
+from langchain_ollama import ChatOllama, OllamaEmbeddings
+from opensearchpy import OpenSearch
+import urllib3
+from sentence_transformers import CrossEncoder
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # 1. Load environment variables
 load_dotenv()
@@ -25,13 +30,21 @@ OLLAMA_LLM_MODEL = os.getenv("OLLAMA_LLM_MODEL", "gpt-oss")
 VOYAGE_API_KEY = os.getenv("VOYAGE_API_KEY")
 VOYAGE_EMBEDDING_MODEL = os.getenv("VOYAGE_EMBEDDING_MODEL", "voyage-4-large")
 
+OPENSEARCH_URL = os.getenv("OPENSEARCH_URL", "https://localhost:9200")
+OPENSEARCH_USER = os.getenv("OPENSEARCH_USER", "admin")
+OPENSEARCH_PASSWORD = os.getenv("OPENSEARCH_PASSWORD", "StrongPassword123!")
+
 # 2. Initialize Clients (Safe Initialization)
 mongo_client = None
 db = None
 docs_collection = None
 chunks_collection = None
 vo = None
-llm = None
+os_client = None
+local_embeddings = None
+reranker = None
+hyde_llm = None
+report_llm = None
 
 try:
     if not MONGO_URI:
@@ -49,8 +62,28 @@ try:
     vo = voyageai.Client(api_key=VOYAGE_API_KEY)
     
     # Initialize Ollama LLM (Local)
-    llm = ChatOllama(model=OLLAMA_LLM_MODEL, base_url=OLLAMA_URL, format="json")
-    print(f"✅ Backend Clients Initialized (Ollama LLM [{OLLAMA_LLM_MODEL}] + Voyage AI Embeddings)")
+    report_llm = ChatOllama(model=OLLAMA_LLM_MODEL, base_url=OLLAMA_URL, format="json")
+    hyde_llm = ChatOllama(model=OLLAMA_LLM_MODEL, base_url=OLLAMA_URL)
+    
+    # Initialize Reranker
+    print("📥 Loading Reranker model (BAAI/bge-reranker-v2-m3)...")
+    reranker = CrossEncoder("BAAI/bge-reranker-v2-m3")
+    
+    # Initialize OpenSearch and Local Embeddings
+    host = OPENSEARCH_URL.replace("https://", "").replace("http://", "").split(":")[0]
+    port = int(OPENSEARCH_URL.split(":")[-1])
+    os_client = OpenSearch(
+        hosts=[{'host': host, 'port': port}],
+        http_compress=True,
+        http_auth=(OPENSEARCH_USER, OPENSEARCH_PASSWORD),
+        use_ssl=True if "https" in OPENSEARCH_URL else False,
+        verify_certs=False,
+        ssl_assert_hostname=False,
+        ssl_show_warn=False
+    )
+    local_embeddings = OllamaEmbeddings(model="bge-m3", base_url=OLLAMA_URL)
+    
+    print(f"✅ Backend Clients Initialized (Ollama LLM [{OLLAMA_LLM_MODEL}] + Voyage AI + OpenSearch)")
 
 except Exception as e:
     print(f"❌ Backend Initialization Error: {e}")
@@ -58,6 +91,7 @@ except Exception as e:
 # --- Models ---
 class QueryRequest(BaseModel):
     query: str
+    db_choice: str = "mongodb"
 
 # --- Helper Functions ---
 
@@ -142,7 +176,7 @@ def generate_report(context: str, question: str):
     # 임무 지침:
     1. 반드시 한국어로 답변하십시오.
     2. 출력은 반드시 순수 JSON 형태여야 합니다(Markdown 등 다른 형식 제외).
-    3. 정확한 증거에 기반하십시오. 만약 증거가 부족하면 솔직하게 보고하십시오.
+    3. [경고] 반드시 주어진 '증거 자료'에 명시된 내용만 사용하십시오. 증거에 없는 내용은 절대로 지어내지 말고, 증거가 부족하면 '알 수 없음' 또는 '증거 불충분'이라고 명확히 기재하십시오.
     """
     
     user_prompt = f"""
@@ -154,6 +188,7 @@ def generate_report(context: str, question: str):
     
     [출력 형식 (JSON)]
     {{
+        "thought_process": "이 질문에 답하기 위해 어떤 증거를 참조할 것이며, 어떻게 결론을 도출할 것인지 1~2문장으로 논리적으로 서술하십시오.",
         "executive_summary": "수사 지시에 대한 핵심 결론을 요약",
         "key_findings": ["발견 사항 1", "발견 사항 2", ...],
         "evidence_references": ["참조 문서 파일명 리스트"],
@@ -170,7 +205,7 @@ def generate_report(context: str, question: str):
         }
 
     try:
-        response = llm.invoke([
+        response = report_llm.invoke([
             ("system", system_prompt),
             ("user", user_prompt)
         ])
@@ -189,44 +224,102 @@ async def query_rag(request: QueryRequest):
     start_time = time.time()
     perf = {}
 
-    # 1. Query Embedding (Voyage AI)
-    t0 = time.time()
-    try:
-        if not vo:
-            raise ValueError("Voyage AI client not initialized")
-        q_vector = get_query_embedding(request.query)
-        perf["embedding_ms"] = (time.time() - t0) * 1000
-    except Exception as e:
-        print(f"❌ Embedding Error: {e}")
-        return {"error": f"Embedding failed: {e}"}
+    if request.db_choice == "opensearch":
+        # === OPENSEARCH LOGIC ===
+        t0 = time.time()
+        try:
+            # 1. HyDE (Hypothetical Document Embeddings)
+            print(f"🔍 Generating HyDE hypothetical document for: {request.query}")
+            hyde_prompt = f"질문: {request.query}\n위 질문에 대한 가상의 핵심 답변을 한 문단으로 작성해 주세요."
+            hyde_res = hyde_llm.invoke(hyde_prompt).content
+            expanded_query = f"{request.query} {hyde_res}"
+            
+            # 2. Embedding expanded query
+            q_vector = local_embeddings.embed_query(expanded_query)
+            perf["embedding_ms"] = (time.time() - t0) * 1000
+            
+            t1 = time.time()
+            # 3. Retrieve 15 candidates
+            os_query = {
+                "size": 15,
+                "query": {
+                    "hybrid": {
+                        "queries": [
+                            {"match": {"text": request.query}},
+                            {"knn": {"embedding": {"vector": q_vector, "k": 15}}}
+                        ]
+                    }
+                },
+                "_source": ["text", "metadata"]
+            }
+            res = os_client.search(index="evidence_chunks", body=os_query, search_pipeline="hybrid-pipeline")
+            hits = res['hits']['hits']
+            
+            candidates = []
+            for hit in hits:
+                source = hit['_source']
+                candidates.append({
+                    "_id": hit['_id'],
+                    "text": source.get("text", ""),
+                    "parent_doc": {"filename": source.get("metadata", {}).get("source", "Unknown")}
+                })
+            
+            # 4. Re-ranking
+            if candidates and reranker:
+                print(f"⚖️ Re-ranking {len(candidates)} candidates...")
+                pairs = [[request.query, cand["text"]] for cand in candidates]
+                rerank_scores = reranker.predict(pairs)
+                for idx, cand in enumerate(candidates):
+                    cand["rerank_score"] = float(rerank_scores[idx])
+                
+                # Sort by rerank score and take top 5
+                retrieved_chunks = sorted(candidates, key=lambda x: x["rerank_score"], reverse=True)[:5]
+            else:
+                retrieved_chunks = candidates[:5]
+                
+        except Exception as e:
+            print(f"❌ OpenSearch Hybrid+Rerank Error: {e}")
+            retrieved_chunks = []
+        perf["opensearch_ms"] = (time.time() - t1) * 1000
 
-    # 2. Hybrid Retrieval (Vector + Keyword with RRF)
-    t1 = time.time()
-    try:
-        # Run searches in parallel (effectively sequential here for simplicity)
-        vector_results = list(chunks_collection.aggregate(get_vector_search_pipeline(q_vector)))
-        keyword_results = list(chunks_collection.aggregate(get_keyword_search_pipeline(request.query)))
-        
-        # Apply Reciprocal Rank Fusion
-        hybrid_results = reciprocal_rank_fusion(vector_results, keyword_results)
-        
-        # Take Top 5 and attach parent document info
-        retrieved_chunks = hybrid_results[:5]
-        for c in retrieved_chunks:
-            parent = docs_collection.find_one({"_id": c["parent_document_id"]})
-            c["parent_doc"] = parent if parent else {"filename": "Unknown"}
+    else:
+        # === MONGODB LOGIC (Original) ===
+        t0 = time.time()
+        try:
+            if not vo:
+                raise ValueError("Voyage AI client not initialized")
+            q_vector = get_query_embedding(request.query)
+            perf["embedding_ms"] = (time.time() - t0) * 1000
+        except Exception as e:
+            print(f"❌ Embedding Error: {e}")
+            return {"error": f"Embedding failed: {e}"}
 
-    except Exception as e:
-        print(f"❌ Hybrid Search Error: {e}")
-        # Fallback to simple regex if Atlas Search fails
-        retrieved_chunks = list(chunks_collection.find({
-            "text": {"$regex": request.query, "$options": "i"}
-        }).limit(5))
-        for c in retrieved_chunks:
-            parent = docs_collection.find_one({"_id": c["parent_document_id"]})
-            c["parent_doc"] = parent if parent else {"filename": "Unknown"}
-    
-    perf["atlas_search_ms"] = (time.time() - t1) * 1000
+        t1 = time.time()
+        try:
+            # Run searches in parallel (effectively sequential here for simplicity)
+            vector_results = list(chunks_collection.aggregate(get_vector_search_pipeline(q_vector)))
+            keyword_results = list(chunks_collection.aggregate(get_keyword_search_pipeline(request.query)))
+            
+            # Apply Reciprocal Rank Fusion
+            hybrid_results = reciprocal_rank_fusion(vector_results, keyword_results)
+            
+            # Take Top 5 and attach parent document info
+            retrieved_chunks = hybrid_results[:5]
+            for c in retrieved_chunks:
+                parent = docs_collection.find_one({"_id": c["parent_document_id"]})
+                c["parent_doc"] = parent if parent else {"filename": "Unknown"}
+
+        except Exception as e:
+            print(f"❌ Hybrid Search Error: {e}")
+            # Fallback to simple regex if Atlas Search fails
+            retrieved_chunks = list(chunks_collection.find({
+                "text": {"$regex": request.query, "$options": "i"}
+            }).limit(5))
+            for c in retrieved_chunks:
+                parent = docs_collection.find_one({"_id": c["parent_document_id"]})
+                c["parent_doc"] = parent if parent else {"filename": "Unknown"}
+        
+        perf["atlas_search_ms"] = (time.time() - t1) * 1000
 
     # 3. Generation (Ollama)
     t2 = time.time()
@@ -246,7 +339,7 @@ async def query_rag(request: QueryRequest):
         for doc in docs:
             doc["_id"] = str(doc["_id"])
             if "parent_document_id" in doc: doc["parent_document_id"] = str(doc["parent_document_id"])
-            if "parent_doc" in doc: doc["parent_doc"]["_id"] = str(doc["parent_doc"]["_id"])
+            if "parent_doc" in doc and "_id" in doc["parent_doc"]: doc["parent_doc"]["_id"] = str(doc["parent_doc"]["_id"])
         return docs
 
     perf["total_backend_ms"] = (time.time() - start_time) * 1000

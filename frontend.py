@@ -67,6 +67,21 @@ with st.sidebar:
     """
     st.markdown(tech_stack_md)
     st.markdown("---")
+    st.subheader("🗄️ 검색 데이터베이스 선택")
+    
+    db_options = {
+        "MongoDB (Atlas Hybrid)": "mongodb",
+        "OpenSearch (Local Vector)": "opensearch"
+    }
+    
+    selected_db_label = st.radio(
+        "검색에 사용할 엔진을 선택하세요",
+        list(db_options.keys()),
+        index=0 if st.session_state.get("db_choice", "mongodb") == "mongodb" else 1
+    )
+    st.session_state.db_choice = db_options[selected_db_label]
+
+    st.markdown("---")
     st.subheader("💡 추천 수사 단서")
     example_queries = ["보험 약관에서 고혈압 관련 내용을 찾아주세요", "계약 위반 시 해지 절차는 어떻게 되나요?", "금융 실명제 위반 사례와 벌칙에 대해 알려주세요"]
     for q in example_queries:
@@ -84,6 +99,8 @@ if "messages" not in st.session_state:
     st.session_state.messages = []
 if "last_result" not in st.session_state:
     st.session_state.last_result = None
+if "db_choice" not in st.session_state:
+    st.session_state.db_choice = "mongodb"
 
 chat_column, analysis_column = st.columns([6, 4])
 
@@ -107,7 +124,7 @@ if st.session_state.messages and st.session_state.messages[-1]["role"] == "user"
     with st.chat_message("assistant", avatar="🤖"):
         with st.spinner("AI 분석관 '솔라리스'가 실시간으로 데이터를 분석 중입니다..."):
             try:
-                response = requests.post(API_ENDPOINT, json={"query": last_user_message}, timeout=90)
+                response = requests.post(API_ENDPOINT, json={"query": last_user_message, "db_choice": st.session_state.db_choice}, timeout=90)
                 response.raise_for_status()
                 result = response.json()
                 st.session_state.last_result = result
@@ -133,8 +150,13 @@ with analysis_column:
                 st.markdown('<hr class="compact-hr">', unsafe_allow_html=True)
                 
                 cols = st.columns(3)
-                cols[0].metric("Voyage AI", f"{query_perf.get('embedding_ms', 0):.0f} ms")
-                cols[1].metric("Atlas 하이브리드", f"{query_perf.get('atlas_search_ms', 0):.0f} ms")
+                if "opensearch_ms" in query_perf:
+                    cols[0].metric("Ollama 임베딩", f"{query_perf.get('embedding_ms', 0):.0f} ms")
+                    cols[1].metric("OpenSearch k-NN", f"{query_perf.get('opensearch_ms', 0):.0f} ms")
+                else:
+                    cols[0].metric("Voyage AI 임베딩", f"{query_perf.get('embedding_ms', 0):.0f} ms")
+                    cols[1].metric("Atlas 하이브리드", f"{query_perf.get('atlas_search_ms', 0):.0f} ms")
+                
                 cols[2].metric("Ollama (gpt-oss)", f"{query_perf.get('llm_generation_ms', 0):.0f} ms")
             else:
                 st.info("성능 데이터 없음")

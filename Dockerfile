@@ -4,6 +4,12 @@ FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 # 2. 작업 디렉토리 설정
 WORKDIR /app
 
+# 시스템 의존성 설치 (psutil 등 컴파일이 필요한 패키지용)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    python3-dev \
+    && rm -rf /var/lib/apt/lists/*
+
 # 3. 환경 변수 설정
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \

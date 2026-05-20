@@ -45,6 +45,7 @@ services:
     environment:
       - OLLAMA_URL=http://host.docker.internal:11434
       - OPENSEARCH_URL=https://opensearch:9200
+      - NEO4J_URI=bolt://neo4j:7687
     command: ["python", "backend.py"]
     # Host.docker.internal을 통해 로컬 Ollama에 자유롭게 접속할 수 있도록 추가
     extra_hosts:

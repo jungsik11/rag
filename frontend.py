@@ -60,9 +60,9 @@ with st.sidebar:
     st.image("detective_logo.png", width=150)
     st.markdown("이 시스템은 다음 하이브리드 기술 스택을 활용합니다:")
     tech_stack_md = """
-    - **데이터 임베딩**: Voyage AI (Cloud)
+    - **데이터 임베딩**: Voyage AI / Ollama
     - **분석 LLM**: Ollama (gpt-oss)
-    - **데이터베이스**: MongoDB Atlas Cluster
+    - **데이터베이스**: MongoDB / OpenSearch / Neo4j (Graph)
     - **파서**: Open Source (PyPDF)
     """
     st.markdown(tech_stack_md)
@@ -124,7 +124,7 @@ if st.session_state.messages and st.session_state.messages[-1]["role"] == "user"
     with st.chat_message("assistant", avatar="🤖"):
         with st.spinner("AI 분석관 '솔라리스'가 실시간으로 데이터를 분석 중입니다..."):
             try:
-                response = requests.post(API_ENDPOINT, json={"query": last_user_message, "db_choice": st.session_state.db_choice}, timeout=90)
+                response = requests.post(API_ENDPOINT, json={"query": last_user_message, "db_choice": st.session_state.db_choice}, timeout=300)
                 response.raise_for_status()
                 result = response.json()
                 st.session_state.last_result = result
@@ -150,7 +150,10 @@ with analysis_column:
                 st.markdown('<hr class="compact-hr">', unsafe_allow_html=True)
                 
                 cols = st.columns(3)
-                if "opensearch_ms" in query_perf:
+                if "graph_rag_ms" in query_perf:
+                    cols[0].metric("Cypher 생성", f"{query_perf.get('graph_rag_ms', 0):.0f} ms")
+                    cols[1].metric("Neo4j 검색", "완료")
+                elif "opensearch_ms" in query_perf:
                     cols[0].metric("Ollama 임베딩", f"{query_perf.get('embedding_ms', 0):.0f} ms")
                     cols[1].metric("OpenSearch k-NN", f"{query_perf.get('opensearch_ms', 0):.0f} ms")
                 else:

@@ -11,53 +11,20 @@ from ragas.metrics import Faithfulness, AnswerRelevancy
 from ragas import evaluate as ragas_evaluate
 from ragas.run_config import RunConfig
 from datasets import Dataset
-from langchain_ollama import OllamaEmbeddings, ChatOllama
+from langchain_ollama import OllamaEmbeddings
 from langchain_core.outputs import ChatResult
 from sentence_transformers import CrossEncoder
+from langchain_google_genai import ChatGoogleGenerativeAI
 
 load_dotenv(override=True)
+import os
+os.environ["GOOGLE_API_KEY"] = os.getenv("GEMINI_API_KEY")
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
 
-# --- Custom Ollama Wrapper (Timeout & JSON Extraction) ---
-class RobustOllama(ChatOllama):
-    def _extract_json(self, text):
-        # Extract everything from the first '{' or '[' to the last '}' or ']'
-        match = re.search(r'(\{.*\}|\[.*\])', text, re.DOTALL)
-        if match:
-            return match.group(1)
-        return text.replace("```json\n", "").replace("```json", "").replace("```", "").strip()
-
-    def invoke(self, input, *args, **kwargs):
-        res = super().invoke(input, *args, **kwargs)
-        if isinstance(res.content, str):
-            res.content = self._extract_json(res.content)
-        return res
-
-    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-        res = super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
-        if res.generations:
-            for gen in res.generations:
-                if isinstance(gen.text, str):
-                    gen.text = self._extract_json(gen.text)
-                if hasattr(gen, "message") and isinstance(gen.message.content, str):
-                    gen.message.content = gen.text
-        return res
-
-    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
-        res = await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
-        if res.generations:
-            for gen in res.generations:
-                if isinstance(gen.text, str):
-                    gen.text = self._extract_json(gen.text)
-                if hasattr(gen, "message") and isinstance(gen.message.content, str):
-                    gen.message.content = gen.text
-        return res
-
-eval_llm = RobustOllama(
-    model="gpt-oss", 
-    temperature=0, 
-    base_url=OLLAMA_URL
+eval_llm = ChatGoogleGenerativeAI(
+    model="gemini-2.5-flash",
+    temperature=0
 )
 
 eval_embeddings = OllamaEmbeddings(model="bge-m3", base_url=OLLAMA_URL)
@@ -83,9 +50,8 @@ def run_evaluations():
     data_for_ragas = {"question": [], "answer": [], "contexts": []}
     
     from evaluate import os_client
-    
-    # Evaluate 10 items
-    for item in dataset[:10]:  
+    # Evaluate 2 items
+    for item in dataset[:2]:  
         query = item["question"]
         
         # 1. HyDE

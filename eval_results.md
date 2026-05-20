@@ -6,7 +6,7 @@
 
 | 프레임워크 | Faithfulness (사실성/환각여부) | Answer Relevance (답변 관련성) |
 |---|---|---|
-| **Ragas** | 0.99 | 0.92 |
+| **Ragas** | 0.67 | 0.94 |
 
 * **Faithfulness**: LLM이 주어진 문서(Context)의 내용만을 바탕으로 답변을 작성했는지 평가합니다.
 * **Answer Relevance**: 사용자의 질문 의도를 명확하게 파악하고 관련된 답변을 했는지 평가합니다.

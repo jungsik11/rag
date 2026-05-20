@@ -10,6 +10,7 @@ from langchain_ollama import ChatOllama, OllamaEmbeddings
 from opensearchpy import OpenSearch
 import urllib3
 from sentence_transformers import CrossEncoder
+from langchain_neo4j import Neo4jGraph, GraphCypherQAChain, Neo4jVector
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -45,6 +46,8 @@ local_embeddings = None
 reranker = None
 hyde_llm = None
 report_llm = None
+graph_chain = None
+neo4j_vector = None
 
 try:
     if not MONGO_URI:
@@ -61,9 +64,9 @@ try:
         
     vo = voyageai.Client(api_key=VOYAGE_API_KEY)
     
-    # Initialize Ollama LLM (Local)
-    report_llm = ChatOllama(model=OLLAMA_LLM_MODEL, base_url=OLLAMA_URL, format="json")
-    hyde_llm = ChatOllama(model=OLLAMA_LLM_MODEL, base_url=OLLAMA_URL)
+    # Initialize Ollama LLM (Local) with long timeout
+    report_llm = ChatOllama(model=OLLAMA_LLM_MODEL, base_url=OLLAMA_URL, format="json", timeout=300)
+    hyde_llm = ChatOllama(model=OLLAMA_LLM_MODEL, base_url=OLLAMA_URL, timeout=300)
     
     # Initialize Reranker
     print("📥 Loading Reranker model (BAAI/bge-reranker-v2-m3)...")
@@ -82,6 +85,8 @@ try:
         ssl_show_warn=False
     )
     local_embeddings = OllamaEmbeddings(model="bge-m3", base_url=OLLAMA_URL)
+    # Neo4j GraphRAG disabled
+    print("🕸️ Neo4j GraphRAG disabled by user request.")
     
     print(f"✅ Backend Clients Initialized (Ollama LLM [{OLLAMA_LLM_MODEL}] + Voyage AI + OpenSearch)")
 
@@ -196,7 +201,7 @@ def generate_report(context: str, question: str):
     }}
     """
     
-    if llm is None:
+    if report_llm is None:
         return {
             "executive_summary": "기록 생성 실패: LLM이 초기화되지 않았습니다.",
             "key_findings": [],
@@ -240,6 +245,7 @@ async def query_rag(request: QueryRequest):
             
             t1 = time.time()
             # 3. Retrieve 15 candidates
+            print(f"📂 Searching candidates in OpenSearch...")
             os_query = {
                 "size": 15,
                 "query": {
@@ -281,6 +287,24 @@ async def query_rag(request: QueryRequest):
             print(f"❌ OpenSearch Hybrid+Rerank Error: {e}")
             retrieved_chunks = []
         perf["opensearch_ms"] = (time.time() - t1) * 1000
+
+    elif request.db_choice == "graphrag":
+        # === GRAPHRAG LOGIC (DISABLED) ===
+        t0 = time.time()
+        retrieved_chunks = [{"text": "GraphRAG는 현재 비활성화되어 있습니다.", "parent_doc": {"filename": "System"}}]
+        structured_answer = {
+            "thought_process": "GraphRAG가 비활성화되어 요청을 처리할 수 없습니다.",
+            "executive_summary": "GraphRAG 비활성화됨",
+            "key_findings": ["사용자가 그래프 DB를 비활성화하도록 설정함"],
+            "evidence_references": [],
+            "conclusion": "검색 실패 (GraphRAG 비활성화)"
+        }
+        perf["graph_rag_ms"] = (time.time() - t0) * 1000
+        return {
+            "structured_answer": structured_answer,
+            "retrieved_docs": retrieved_chunks,
+            "query_performance": perf
+        }
 
     else:
         # === MONGODB LOGIC (Original) ===
@@ -331,18 +355,21 @@ async def query_rag(request: QueryRequest):
         context_list.append(f"증거({filename}): {c['text']}")
     context_str = "\n\n".join(context_list) if context_list else "제공된 증거 자료가 없습니다."
     
+    print(f"📝 Generating structured report using {OLLAMA_LLM_MODEL}...")
     structured_answer = generate_report(context_str, request.query)
     perf["llm_generation_ms"] = (time.time() - t2) * 1000
+    print(f"✅ Generation complete in {perf['llm_generation_ms']:.2f}ms")
 
     # Conversion of BSON ObjectId to String
     def stringify_docs(docs):
         for doc in docs:
-            doc["_id"] = str(doc["_id"])
+            if "_id" in doc: doc["_id"] = str(doc["_id"])
             if "parent_document_id" in doc: doc["parent_document_id"] = str(doc["parent_document_id"])
             if "parent_doc" in doc and "_id" in doc["parent_doc"]: doc["parent_doc"]["_id"] = str(doc["parent_doc"]["_id"])
         return docs
 
     perf["total_backend_ms"] = (time.time() - start_time) * 1000
+    print(f"🏁 Total backend processing time: {perf['total_backend_ms']:.2f}ms")
 
     return {
         "structured_answer": structured_answer,
